@@ -1,6 +1,10 @@
+import asyncio
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -121,6 +125,40 @@ class SymbolResolutionCollisionTests(unittest.TestCase):
                 qualified_name="services.cart.calculateTotal",
             )
         )
+
+
+class IndexingReliabilityTests(unittest.TestCase):
+    def test_empty_repo_still_deletes_namespace_and_upsert_errors_raise(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_idx = MagicMock()
+            mock_client = MagicMock()
+            mock_client.Index.return_value = mock_idx
+
+            with patch.object(rag, "get_pinecone", return_value=mock_client):
+                res = asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
+            self.assertEqual(res["chunks"], 0)
+            mock_idx.delete.assert_called_once_with(delete_all=True, namespace="owner__repo")
+
+            # Non-404 delete errors must propagate
+            mock_idx.delete.side_effect = RuntimeError("pinecone down")
+            with patch.object(rag, "get_pinecone", return_value=mock_client):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
+
+            # Upsert errors must propagate
+            Path(tmpdir, "app.py").write_text("def hello():\n    return 1\n", encoding="utf8")
+            mock_idx.delete.side_effect = None
+            mock_idx.upsert.side_effect = RuntimeError("upsert failed")
+            with patch.object(rag, "get_pinecone", return_value=mock_client):
+                with self.assertRaises(RuntimeError):
+                    asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
+
+    def test_existing_clone_pull_failure_raises(self):
+        with patch("os.path.exists", return_value=True), patch(
+            "subprocess.run", side_effect=subprocess.CalledProcessError(1, ["git", "pull"])
+        ):
+            with self.assertRaises(subprocess.CalledProcessError):
+                asyncio.run(rag.index_repository("owner/repo", "owner/repo"))
 
 
 if __name__ == "__main__":

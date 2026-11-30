@@ -751,10 +751,7 @@ async def index_repository(repo_path, namespace):
             os.makedirs(os.path.dirname(local_path), exist_ok=True)
             subprocess.run(["git", "clone", f"https://github.com/{repo_path}.git", local_path], check=True)
         else:
-            try:
-                subprocess.run(["git", "-C", local_path, "pull"], check=False)
-            except Exception:
-                pass
+            subprocess.run(["git", "-C", local_path, "pull", "--ff-only"], check=True)
     vectors = []
     file_entries = []
     parsed_files = {}
@@ -814,18 +811,18 @@ async def index_repository(repo_path, namespace):
                 },
             })
     client = get_pinecone()
-    if client and vectors:
+    if client:
         idx = client.Index(os.getenv("PINECONE_INDEX"))
         try:
             idx.delete(delete_all=True, namespace=namespace)
-        except Exception:
-            pass
+        except Exception as exc:
+            status = getattr(exc, "status", None)
+            msg = str(exc).lower()
+            if status != 404 and "not found" not in msg and "404" not in msg:
+                raise
         for i in range(0, len(vectors), 100):
             batch = vectors[i:i+100]
-            try:
-                idx.upsert(vectors=batch, namespace=namespace)
-            except Exception:
-                pass
+            idx.upsert(vectors=batch, namespace=namespace)
     return {"namespace": namespace, "chunks": len(vectors), "pinecone": bool(client)}
 
 
