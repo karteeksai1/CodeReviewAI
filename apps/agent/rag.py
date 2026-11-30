@@ -435,9 +435,13 @@ def _resolve_exported_symbol(
     if not target_file or target_file not in parsed_files or depth > 4:
         return None, None
     parsed = parsed_files[target_file]
-    for d in parsed.get("definitions", []):
-        if d["name"] == symbol_name:
-            return target_file, d.get("qualified_name") or f"{_module_name(target_file)}.{symbol_name}"
+    module_name = _module_name(target_file)
+    defs = [d for d in parsed.get("definitions", []) if d["name"] == symbol_name]
+    if defs:
+        # Prefer top-level module export over nested class methods of the same name.
+        top_level = next((d for d in defs if d.get("enclosing") == module_name), None)
+        chosen = top_level or defs[0]
+        return target_file, chosen.get("qualified_name") or f"{module_name}.{symbol_name}"
     for reexp in parsed.get("reexports", []):
         if reexp["exported_name"] == symbol_name or reexp["exported_name"] == "*":
             next_file = _resolve_module_path(target_file, reexp["source_module"], known_files)
