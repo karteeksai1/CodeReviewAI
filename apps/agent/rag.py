@@ -896,9 +896,12 @@ def _format_match(match, score: float) -> dict:
         "start_line": meta.get("start_line"),
         "end_line": meta.get("end_line"),
         "defined_symbols": meta.get("defined_symbols") or [],
+        "qualified_symbols": meta.get("qualified_symbols") or [],
         "symbol_signatures": meta.get("symbol_signatures") or [],
         "imported_symbols": meta.get("imported_symbols") or [],
         "called_symbols": meta.get("called_symbols") or [],
+        "resolved_calls": meta.get("resolved_calls") or [],
+        "resolved_call_records": meta.get("resolved_call_records") or [],
     }
 
 
@@ -976,27 +979,37 @@ async def retrieve_context(namespace, query, limit=3, extension=None, target_pat
         await decrement_rag_calls(success)
 
 
-def _is_confirmed_caller(match_dict: dict, symbol: str, source_stem: str) -> bool:
-    text = match_dict.get("text", "")
-    # Require an exact word-boundary call or import of the symbol (never substring matches like calculateTotalWithTax).
-    if re.search(rf"\b{re.escape(symbol)}\s*\(", text):
+def _is_confirmed_caller(match_dict: dict, symbol: str, source_path: str | None = None, qualified_name: str | None = None) -> bool:
+    """Fail-closed caller verification: require resolved symbol graph or parsed import+call proof, never bare regex."""
+    resolved_calls = match_dict.get("resolved_calls") or []
+    if qualified_name and qualified_name in resolved_calls:
         return True
+
+    called_symbols = match_dict.get("called_symbols") or []
+    if source_path and match_dict.get("path") == source_path and symbol in called_symbols:
+        return True
+
     imported = match_dict.get("imported_symbols") or []
-    if symbol in imported or (source_stem and source_stem in imported):
-        return bool(re.search(rf"\b{re.escape(symbol)}\b", text))
+    source_stem = Path(source_path).stem if source_path else ""
+    if symbol in called_symbols and (symbol in imported or (source_stem and source_stem in imported)):
+        return True
+
     return False
 
 
 async def retrieve_symbol_references(namespace, symbol_info: dict, extension=None, source_path=None, limit=3) -> dict:
-    """Retrieve exact symbol definitions and confirmed callers first; keep vector search as optional supporting context."""
+    """Retrieve exact symbol definitions and resolved callers first; fail closed on uncertain matches and separate semantic context."""
     symbol = symbol_info.get("name", "")
+    qualified_name = symbol_info.get("qualified_name")
     new_signature = symbol_info.get("new_signature")
     namespace = normalize_namespace(namespace)
     empty = {
         "symbol": symbol,
+        "qualified_name": qualified_name,
         "new_signature": new_signature,
         "exact_definitions": [],
         "confirmed_callers": [],
+        "unresolved_references": [],
         "semantic_candidates": [],
     }
     client = get_pinecone()
@@ -1007,12 +1020,12 @@ async def retrieve_symbol_references(namespace, symbol_info: dict, extension=Non
     success = False
     try:
         idx = client.Index(os.getenv("PINECONE_INDEX"))
-        query_text = f"{symbol} {new_signature or ''}".strip()
+        query_text = f"{qualified_name or symbol} {new_signature or ''}".strip()
         query_vector = await embed_text(query_text)
         source_stem = Path(source_path).stem if source_path else ""
 
-        def_filter = {"defined_symbols": {"$in": [symbol]}}
-        call_filter = {"called_symbols": {"$in": [symbol]}}
+        def_filter = {"qualified_symbols": {"$in": [qualified_name]}} if qualified_name else {"defined_symbols": {"$in": [symbol]}}
+        call_filter = {"resolved_calls": {"$in": [qualified_name]}} if qualified_name else {"called_symbols": {"$in": [symbol]}}
         if extension:
             def_filter["extension"] = {"$eq": extension}
             call_filter["extension"] = {"$eq": extension}
@@ -1035,27 +1048,34 @@ async def retrieve_symbol_references(namespace, symbol_info: dict, extension=Non
         exact_definitions = [
             _format_match(m, float(getattr(m, "score", 0.0) or 0.0))
             for m in def_res.matches
-            if symbol in ((m.metadata or {}).get("defined_symbols") or [])
+            if (qualified_name and qualified_name in ((m.metadata or {}).get("qualified_symbols") or []))
+            or (not qualified_name and symbol in ((m.metadata or {}).get("defined_symbols") or []))
         ][:limit]
 
         raw_callers = [
             _format_match(m, float(getattr(m, "score", 0.0) or 0.0))
             for m in call_res.matches
         ]
-        confirmed_callers = [
-            c for c in raw_callers
-            if _is_confirmed_caller(c, symbol, source_stem)
-            and not (c.get("path") == source_path and symbol in (c.get("defined_symbols") or []))
-        ]
-        # Rank callers that explicitly import the symbol or source module first.
+        confirmed_callers = []
+        unresolved_references = []
+        for c in raw_callers:
+            if c.get("path") == source_path and symbol in (c.get("defined_symbols") or []) and qualified_name not in (c.get("resolved_calls") or []):
+                continue
+            if _is_confirmed_caller(c, symbol, source_path=source_path, qualified_name=qualified_name):
+                confirmed_callers.append(c)
+            else:
+                unresolved_references.append(c)
+
         confirmed_callers.sort(
             key=lambda c: (
+                1 if (qualified_name and qualified_name in (c.get("resolved_calls") or [])) else 0,
                 1 if (symbol in (c.get("imported_symbols") or []) or (source_stem and source_stem in (c.get("imported_symbols") or []))) else 0,
                 c.get("score", 0.0),
             ),
             reverse=True,
         )
         confirmed_callers = confirmed_callers[:limit]
+        unresolved_references = unresolved_references[:limit]
 
         confirmed_keys = {(item.get("path"), item.get("text")) for item in exact_definitions + confirmed_callers}
         semantic_candidates = []
@@ -1075,9 +1095,11 @@ async def retrieve_symbol_references(namespace, symbol_info: dict, extension=Non
         success = True
         return {
             "symbol": symbol,
+            "qualified_name": qualified_name,
             "new_signature": new_signature,
             "exact_definitions": exact_definitions,
             "confirmed_callers": confirmed_callers,
+            "unresolved_references": unresolved_references,
             "semantic_candidates": semantic_candidates[:limit],
         }
     except Exception:
