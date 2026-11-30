@@ -536,11 +536,30 @@ def build_repo_symbol_graph(parsed_files: dict[str, dict]) -> dict:
     }
 
 
-def parse_changed_symbols(path: str, patch: str) -> list[dict]:
-    """Parse a diff patch to identify changed/removed symbols and their new signatures."""
+def _extract_changed_head_lines(patch: str) -> set[int]:
+    changed_lines = set()
+    cur = 0
+    for line in (patch or "").splitlines():
+        if line.startswith("@@"):
+            m = re.search(r"\+(\d+)", line)
+            cur = (int(m.group(1)) - 1) if m else cur
+            continue
+        if line.startswith("+++") or line.startswith("---"):
+            continue
+        if line.startswith("+"):
+            cur += 1
+            changed_lines.add(cur)
+        elif not line.startswith("-"):
+            cur += 1
+    return changed_lines
+
+
+def parse_changed_symbols(path: str, patch: str, content: str | None = None) -> list[dict]:
+    """Match PR changes to symbols by parsing PR head content (when available) and diff hunks by path, enclosing scope, and name."""
     lang = get_file_language(path)
     if not lang or not patch:
         return []
+    module_name = _module_name(path)
     removed_defs = {}
     added_defs = {}
     hunk_symbols = []
@@ -566,35 +585,68 @@ def parse_changed_symbols(path: str, patch: str) -> list[dict]:
                 added_defs[symbol] = line_content.strip()
 
     changed = []
-    seen = set()
+    seen_keys: set[tuple[str, str, str]] = set()
+
+    if content:
+        head_lines = _extract_changed_head_lines(patch)
+        head_parsed = parse_file_symbols_and_refs(path, content)
+        for d in head_parsed.get("definitions", []):
+            if any(d["start_line"] <= ln <= d["end_line"] for ln in head_lines):
+                key = (path, d["enclosing"], d["name"])
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                old_sig = removed_defs.get(d["name"])
+                changed.append({
+                    "name": d["name"],
+                    "qualified_name": d.get("qualified_name") or f"{module_name}.{d['name']}",
+                    "enclosing": d["enclosing"],
+                    "path": path,
+                    "old_signature": old_sig,
+                    "new_signature": d["signature"],
+                    "change_type": "modified" if old_sig and old_sig != d["signature"] else "body_modified",
+                })
+
+    seen_names = {c["name"] for c in changed}
     for symbol, old_def in removed_defs.items():
+        if symbol in seen_names:
+            continue
         if symbol in added_defs:
             if old_def != added_defs[symbol]:
                 changed.append({
                     "name": symbol,
+                    "qualified_name": f"{module_name}.{symbol}",
+                    "enclosing": module_name,
+                    "path": path,
                     "old_signature": old_def,
                     "new_signature": added_defs[symbol],
                     "change_type": "modified",
                 })
-                seen.add(symbol)
+                seen_names.add(symbol)
         else:
             changed.append({
                 "name": symbol,
+                "qualified_name": f"{module_name}.{symbol}",
+                "enclosing": module_name,
+                "path": path,
                 "old_signature": old_def,
                 "new_signature": None,
                 "change_type": "removed",
             })
-            seen.add(symbol)
+            seen_names.add(symbol)
 
     for symbol in hunk_symbols:
-        if symbol not in seen:
+        if symbol not in seen_names:
             changed.append({
                 "name": symbol,
+                "qualified_name": f"{module_name}.{symbol}",
+                "enclosing": module_name,
+                "path": path,
                 "old_signature": None,
                 "new_signature": added_defs.get(symbol),
                 "change_type": "body_modified",
             })
-            seen.add(symbol)
+            seen_names.add(symbol)
 
     return changed
 
@@ -1047,7 +1099,7 @@ async def collect_dependency_contexts(namespace: str, files: list[dict], max_que
         if not get_file_language(path):
             logger.info("Dependency retrieval skipped", path=path, reason="unsupported language")
             continue
-        changed_syms = parse_changed_symbols(path, file.get("patch", ""))
+        changed_syms = parse_changed_symbols(path, file.get("patch", ""), content=file.get("content"))
         ext = Path(path).suffix.lower()
         for sym_info in changed_syms[:5]:
             if len(tasks) >= max_queries:
