@@ -26,7 +26,7 @@ async def style_agent(state):
     async def fetch_file_context(path, file_obj):
         try:
             query = build_retrieval_query(file_obj, "style standards naming")
-            return path, await retrieve_context(namespace, query, limit=5)
+            return path, await retrieve_context(namespace, query, limit=5, target_path=path)
         except Exception:
             return path, []
 

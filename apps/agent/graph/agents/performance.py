@@ -6,7 +6,7 @@ import structlog
 
 from graph.agents.common import finding, iter_added_lines
 from llm.groq import diff_excerpt, groq_json, normalize_findings
-from rag import build_retrieval_query, retrieve_context, get_file_language, detect_signature_changes
+from rag import build_retrieval_query, collect_dependency_contexts, retrieve_context
 
 logger = structlog.get_logger()
 
@@ -27,7 +27,7 @@ async def performance_agent(state):
     async def fetch_file_context(path, file_obj):
         try:
             query = build_retrieval_query(file_obj, "performance loop query")
-            return path, await retrieve_context(namespace, query, limit=5)
+            return path, await retrieve_context(namespace, query, limit=5, target_path=path)
         except Exception:
             return path, []
 
@@ -61,46 +61,7 @@ async def performance_agent(state):
             findings.append(finding("performance", "medium", "Repeated string concatenation in a loop is inefficient", "Concatenating strings with += inside a loop creates a new string object on every iteration. Collect parts in a list and join at the end.", file, line, 0.84, rag_context=context))
 
     dep_start = time.perf_counter()
-    dep_contexts = []
-    dep_queries_count = 0
-    changed_symbols_by_file = {}
-
-    for file in state.get("files", []):
-        path = file.get("path")
-        if not path or file.get("status") == "removed":
-            continue
-        lang = get_file_language(path)
-        if not lang:
-            logger.info("Dependency retrieval skipped", path=path, reason="unsupported language")
-            continue
-        symbols = detect_signature_changes(path, file.get("patch", ""))
-        if symbols:
-            changed_symbols_by_file[path] = symbols[:5]
-
-    tasks = []
-    meta = []
-    for path, symbols in changed_symbols_by_file.items():
-        ext = Path(path).suffix.lower()
-        for sym in symbols:
-            if len(tasks) >= 15:
-                break
-            meta.append((sym, ext))
-            query_text = f"{sym} usage reference"
-            tasks.append(retrieve_context(namespace, query_text, limit=3, extension=ext))
-
-    if tasks:
-        query_results = await asyncio.gather(*tasks)
-        for (sym, ext), res in zip(meta, query_results):
-            dep_queries_count += 1
-            if res:
-                formatted_snippets = []
-                for match in res:
-                    formatted_snippets.append(f"File: {match.get('path')}\nSnippet:\n{match.get('text')}")
-                snippets_str = "\n---\n".join(formatted_snippets)
-                dep_contexts.append(f"References to symbol '{sym}' in other {ext} files:\n{snippets_str}")
-            else:
-                dep_contexts.append(f"References to symbol '{sym}' in other {ext} files: no other same-language references found in the indexed codebase")
-
+    dep_contexts, dep_queries_count = await collect_dependency_contexts(namespace, state.get("files", []))
     dep_duration = int((time.perf_counter() - dep_start) * 1000)
     state["dependency_latency_ms"] = state.get("dependency_latency_ms", 0) + dep_duration
     if dep_queries_count > 0:
