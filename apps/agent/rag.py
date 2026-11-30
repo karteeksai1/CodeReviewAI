@@ -106,15 +106,89 @@ def extract_symbol_name(line: str, lang: str) -> str | None:
     return None
 
 
+def _module_name(rel_path: str) -> str:
+    p = Path(rel_path)
+    parts = list(p.with_suffix("").parts)
+    if parts and parts[-1] == "index" and len(parts) > 1:
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _strip_js_comments_and_strings(text: str) -> str:
+    """Replace JS/TS comments and string literals with spaces while preserving line numbers."""
+    out = []
+    i = 0
+    n = len(text)
+    in_line_comment = False
+    in_block_comment = False
+    quote_char = None
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+                out.append("\n")
+            else:
+                out.append(" ")
+            i += 1
+        elif in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                out.extend([" ", " "])
+                i += 2
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        elif quote_char is not None:
+            if ch == "\\" and i + 1 < n:
+                out.extend([" ", "\n" if nxt == "\n" else " "])
+                i += 2
+            elif ch == quote_char:
+                quote_char = None
+                out.append(" ")
+                i += 1
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+        else:
+            if ch == "/" and nxt == "/":
+                in_line_comment = True
+                out.extend([" ", " "])
+                i += 2
+            elif ch == "/" and nxt == "*":
+                in_block_comment = True
+                out.extend([" ", " "])
+                i += 2
+            elif ch in ("'", '"', "`"):
+                quote_char = ch
+                out.append(" ")
+                i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
 def _parse_python_symbols(rel_path: str, text: str) -> dict:
-    """Parse Python AST for function/class definitions, imports, and call sites."""
+    """Parse Python AST for qualified definitions, structured imports/aliases, and call sites."""
     definitions = []
     imported_symbols = []
+    imports = []
+    reexports = []
     calls = []
+    module_name = _module_name(rel_path)
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return {"definitions": definitions, "imported_symbols": imported_symbols, "calls": calls}
+        return {
+            "definitions": definitions,
+            "imported_symbols": imported_symbols,
+            "imports": imports,
+            "reexports": reexports,
+            "calls": calls,
+        }
 
     lines = text.splitlines()
 
@@ -123,11 +197,14 @@ def _parse_python_symbols(rel_path: str, text: str) -> dict:
             start = node.lineno
             end = getattr(node, "end_lineno", start)
             sig = lines[start - 1].strip() if 1 <= start <= len(lines) else f"def {node.name}(...)"
+            scope = enclosing or module_name
+            qname = f"{module_name}.{enclosing}.{node.name}" if enclosing else f"{module_name}.{node.name}"
             definitions.append({
                 "name": node.name,
+                "qualified_name": qname,
                 "signature": sig,
                 "file": rel_path,
-                "enclosing": enclosing or Path(rel_path).stem,
+                "enclosing": scope,
                 "start_line": start,
                 "end_line": end,
             })
@@ -139,11 +216,14 @@ def _parse_python_symbols(rel_path: str, text: str) -> dict:
             start = node.lineno
             end = getattr(node, "end_lineno", start)
             sig = lines[start - 1].strip() if 1 <= start <= len(lines) else f"class {node.name}"
+            scope = enclosing or module_name
+            qname = f"{module_name}.{enclosing}.{node.name}" if enclosing else f"{module_name}.{node.name}"
             definitions.append({
                 "name": node.name,
+                "qualified_name": qname,
                 "signature": sig,
                 "file": rel_path,
-                "enclosing": enclosing or Path(rel_path).stem,
+                "enclosing": scope,
                 "start_line": start,
                 "end_line": end,
             })
@@ -153,18 +233,41 @@ def _parse_python_symbols(rel_path: str, text: str) -> dict:
             return
         if isinstance(node, ast.Import):
             for alias in node.names:
-                imported_symbols.append(alias.asname or alias.name.split(".")[0])
+                local_name = alias.asname or alias.name.split(".")[0]
+                imported_symbols.append(local_name)
+                imports.append({
+                    "local_name": local_name,
+                    "imported_name": alias.name.split(".")[-1],
+                    "source_module": alias.name,
+                    "line": node.lineno,
+                })
         elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                imported_symbols.append(node.module.split(".")[-1])
+            mod = node.module or ""
+            if mod:
+                imported_symbols.append(mod.split(".")[-1])
             for alias in node.names:
-                if alias.name != "*":
-                    imported_symbols.append(alias.asname or alias.name)
+                if alias.name == "*":
+                    imports.append({
+                        "local_name": "*",
+                        "imported_name": "*",
+                        "source_module": mod,
+                        "line": node.lineno,
+                    })
+                else:
+                    local_name = alias.asname or alias.name
+                    imported_symbols.append(local_name)
+                    imports.append({
+                        "local_name": local_name,
+                        "imported_name": alias.name,
+                        "source_module": mod,
+                        "line": node.lineno,
+                    })
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
-                calls.append((node.lineno, node.func.id))
+                calls.append({"line": node.lineno, "name": node.func.id, "receiver": None})
             elif isinstance(node.func, ast.Attribute):
-                calls.append((node.lineno, node.func.attr))
+                receiver = node.func.value.id if isinstance(node.func.value, ast.Name) else None
+                calls.append({"line": node.lineno, "name": node.func.attr, "receiver": receiver})
         for child in ast.iter_child_nodes(node):
             _visit(child, enclosing)
 
@@ -172,54 +275,110 @@ def _parse_python_symbols(rel_path: str, text: str) -> dict:
     return {
         "definitions": definitions,
         "imported_symbols": list(dict.fromkeys(imported_symbols)),
+        "imports": imports,
+        "reexports": reexports,
         "calls": calls,
     }
 
 
 def _parse_js_ts_symbols(rel_path: str, text: str) -> dict:
-    """Extract JS/TS definitions, imports, and call sites with line ranges."""
+    """Extract JS/TS qualified definitions, imports/re-exports, and comment/string-safe call sites."""
     definitions = []
     imported_symbols = []
+    imports = []
+    reexports = []
     calls = []
-    lines = text.splitlines()
-    module_stem = Path(rel_path).stem
+    raw_lines = text.splitlines()
+    sanitized_lines = _strip_js_comments_and_strings(text).splitlines()
+    module_name = _module_name(rel_path)
+    brace_depth = 0
+    class_stack: list[tuple[str, int]] = []
 
-    for line_no, raw_line in enumerate(lines, start=1):
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("//"):
-            continue
-        m_imp = re.match(r"import\s+(?:\{([^}]+)\}|([a-zA-Z_][a-zA-Z0-9_]*)|\*\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*))\s+from\s+['\"]([^'\"]+)['\"]", stripped)
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        stripped_raw = raw_line.strip()
+        clean_line = sanitized_lines[line_no - 1] if line_no - 1 < len(sanitized_lines) else ""
+        stripped_clean = clean_line.strip()
+
+        # Parse import / re-export statements from raw line (since module path is a string literal).
+        m_imp = re.match(
+            r"import\s+(?:\{([^}]+)\}|([a-zA-Z_][a-zA-Z0-9_]*)|\*\s+as\s+([a-zA-Z_][a-zA-Z0-9_]*))\s+from\s+['\"]([^'\"]+)['\"]",
+            stripped_raw,
+        )
         if m_imp:
+            mod_spec = m_imp.group(4)
             if m_imp.group(1):
                 for part in m_imp.group(1).split(","):
-                    sym = part.strip().split(" as ")[-1].strip()
-                    if sym:
-                        imported_symbols.append(sym)
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if " as " in part:
+                        orig, alias = [p.strip() for p in part.split(" as ", 1)]
+                    else:
+                        orig, alias = part, part
+                    imported_symbols.append(alias)
+                    imports.append({"local_name": alias, "imported_name": orig, "source_module": mod_spec, "line": line_no})
             if m_imp.group(2):
-                imported_symbols.append(m_imp.group(2))
+                local_name = m_imp.group(2)
+                imported_symbols.append(local_name)
+                imports.append({"local_name": local_name, "imported_name": local_name, "source_module": mod_spec, "line": line_no})
             if m_imp.group(3):
-                imported_symbols.append(m_imp.group(3))
-            imported_symbols.append(Path(m_imp.group(4)).stem)
+                ns_name = m_imp.group(3)
+                imported_symbols.append(ns_name)
+                imports.append({"local_name": ns_name, "imported_name": "*", "source_module": mod_spec, "line": line_no})
+            imported_symbols.append(Path(mod_spec).stem)
 
-        sym = extract_symbol_name(raw_line, "javascript/typescript")
+        m_reexp = re.match(r"export\s+(?:\{([^}]+)\}|(\*))\s+from\s+['\"]([^'\"]+)['\"]", stripped_raw)
+        if m_reexp:
+            mod_spec = m_reexp.group(3)
+            if m_reexp.group(1):
+                for part in m_reexp.group(1).split(","):
+                    part = part.strip()
+                    if not part:
+                        continue
+                    if " as " in part:
+                        orig, alias = [p.strip() for p in part.split(" as ", 1)]
+                    else:
+                        orig, alias = part, part
+                    reexports.append({"exported_name": alias, "imported_name": orig, "source_module": mod_spec, "line": line_no})
+            elif m_reexp.group(2):
+                reexports.append({"exported_name": "*", "imported_name": "*", "source_module": mod_spec, "line": line_no})
+
+        if not stripped_clean:
+            continue
+
+        m_cls = re.match(r"\s*(?:export\s+)?(?:default\s+)?class\s+([a-zA-Z_][a-zA-Z0-9_]*)", clean_line)
+        sym = extract_symbol_name(clean_line, "javascript/typescript")
         if sym:
+            enclosing = class_stack[-1][0] if class_stack else module_name
+            qname = f"{module_name}.{class_stack[-1][0]}.{sym}" if class_stack and not m_cls else f"{module_name}.{sym}"
             definitions.append({
                 "name": sym,
-                "signature": stripped,
+                "qualified_name": qname,
+                "signature": stripped_raw,
                 "file": rel_path,
-                "enclosing": module_stem,
+                "enclosing": enclosing,
                 "start_line": line_no,
-                "end_line": min(len(lines), line_no + 25),
+                "end_line": min(len(raw_lines), line_no + 25),
             })
 
-        for m_call in re.finditer(r"\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", raw_line):
-            callee = m_call.group(1)
+        if m_cls and "{" in clean_line:
+            class_stack.append((m_cls.group(1), brace_depth))
+
+        for m_call in re.finditer(r"(?:([a-zA-Z_][a-zA-Z0-9_]*)\s*\.\s*)?\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(", clean_line):
+            receiver = m_call.group(1)
+            callee = m_call.group(2)
             if callee not in JS_KEYWORDS and callee != sym:
-                calls.append((line_no, callee))
+                calls.append({"line": line_no, "name": callee, "receiver": receiver})
+
+        brace_depth += clean_line.count("{") - clean_line.count("}")
+        while class_stack and brace_depth <= class_stack[-1][1]:
+            class_stack.pop()
 
     return {
         "definitions": definitions,
         "imported_symbols": list(dict.fromkeys(imported_symbols)),
+        "imports": imports,
+        "reexports": reexports,
         "calls": calls,
     }
 
@@ -230,7 +389,7 @@ def parse_file_symbols_and_refs(rel_path: str, text: str) -> dict:
         return _parse_python_symbols(rel_path, text)
     if lang == "javascript/typescript":
         return _parse_js_ts_symbols(rel_path, text)
-    return {"definitions": [], "imported_symbols": [], "calls": []}
+    return {"definitions": [], "imported_symbols": [], "imports": [], "reexports": [], "calls": []}
 
 
 def parse_changed_symbols(path: str, patch: str) -> list[dict]:
@@ -410,11 +569,12 @@ async def index_repository(repo_path, namespace):
                 if d["start_line"] <= end_line and d["end_line"] >= start_line
             ]
             defined_symbols = list(dict.fromkeys(d["name"] for d in overlapping_defs))[:30]
+            qualified_symbols = list(dict.fromkeys(d["qualified_name"] for d in overlapping_defs if d.get("qualified_name")))[:30]
             symbol_signatures = [f"{d['name']}: {d['signature']}" for d in overlapping_defs[:10]]
             enclosing_symbols = list(dict.fromkeys(d["enclosing"] for d in overlapping_defs if d.get("enclosing")))[:15]
             called_symbols = list(dict.fromkeys(
-                callee for line_no, callee in parsed["calls"]
-                if start_line <= line_no <= end_line
+                c["name"] for c in parsed["calls"]
+                if start_line <= c["line"] <= end_line
             ))[:60]
             vectors.append({
                 "id": f"{rel_path}:{index}".replace("/", "__"),
@@ -425,6 +585,7 @@ async def index_repository(repo_path, namespace):
                     "start_line": start_line,
                     "end_line": end_line,
                     "defined_symbols": defined_symbols,
+                    "qualified_symbols": qualified_symbols,
                     "symbol_signatures": symbol_signatures,
                     "enclosing_symbols": enclosing_symbols,
                     "imported_symbols": imported_symbols,
