@@ -1,6 +1,22 @@
 import ts from "typescript";
 import { execSync } from "child_process";
 
+export const SEVERITY_WEIGHT = {
+  critical: 100,
+  high: 80,
+  medium: 55,
+  low: 25,
+  info: 10
+};
+
+export function calculateRiskScore(findings) {
+  const sumWeights = (findings || []).reduce(
+    (sum, item) => sum + (SEVERITY_WEIGHT[item?.severity ?? "info"] ?? 0),
+    0
+  );
+  return Math.round(Math.min(100, sumWeights / 3) * 100) / 100;
+}
+
 export function checkJsSyntax(code, filename) {
   try {
     const sourceFile = ts.createSourceFile(filename, code, ts.ScriptTarget.Latest, true);

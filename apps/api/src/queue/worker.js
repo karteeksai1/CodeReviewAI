@@ -8,7 +8,7 @@ import { createIndexingJob, createReview, initDb, insertFindings, query, updateI
 import { logger } from "../logger.js";
 import { requestAgentIndex, requestAgentReview } from "../services/agent-bridge.js";
 import { fetchPullRequestContext, postReviewSummary } from "../services/github.js";
-import { runDeterministicChecks, deduplicateFindings, normalizeCategory } from "../services/deterministic-checks.js";
+import { SEVERITY_WEIGHT, calculateRiskScore, runDeterministicChecks, deduplicateFindings, normalizeCategory } from "../services/deterministic-checks.js";
 import { connection, REVIEW_QUEUE_NAME } from "./index.js";
 
 await initDb();
@@ -201,12 +201,10 @@ const worker = new Worker(REVIEW_QUEUE_NAME, async (job) => {
     });
     await upsertAgentRuns(review?.id, finalAgentRuns);
     let finalSummary = agentResult.summary;
-    let finalRiskScore = agentResult.risk_score;
+    let finalRiskScore = agentResult.risk_score ?? calculateRiskScore(findings);
     if (deterministicFindings.length > 0) {
-      const severityWeights = { critical: 10, high: 7, medium: 4, low: 2, info: 0 };
-      const sumWeights = findings.reduce((sum, item) => sum + (severityWeights[item.severity] ?? 0), 0);
-      finalRiskScore = Math.min(100, Math.round((sumWeights / 3) * 100) / 100);
-      const sorted = [...findings].sort((a, b) => (severityWeights[b.severity] ?? 0) - (severityWeights[a.severity] ?? 0));
+      finalRiskScore = calculateRiskScore(findings);
+      const sorted = [...findings].sort((a, b) => (SEVERITY_WEIGHT[b.severity] ?? 0) - (SEVERITY_WEIGHT[a.severity] ?? 0));
       const highestPriority = sorted[0];
       finalSummary = `Detected ${findings.length} finding(s). Highest priority: ${highestPriority.severity} ${highestPriority.category} issue, ${highestPriority.title}.`;
     }

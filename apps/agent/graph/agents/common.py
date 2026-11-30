@@ -3,6 +3,12 @@ import re
 SEVERITY_WEIGHT = {"critical": 100, "high": 80, "medium": 55, "low": 25, "info": 10}
 
 
+def calculate_risk_score(findings: list[dict]) -> float:
+    """Calculate canonical 0-100 risk score from findings using SEVERITY_WEIGHT."""
+    total = sum(SEVERITY_WEIGHT.get(item.get("severity", "info"), 0) for item in (findings or []))
+    return round(min(100, total / 3), 2)
+
+
 def iter_added_lines(files):
     for file in files:
         new_line = 0

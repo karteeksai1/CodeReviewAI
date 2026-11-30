@@ -1,5 +1,5 @@
 import re
-from graph.agents.common import SEVERITY_WEIGHT
+from graph.agents.common import SEVERITY_WEIGHT, calculate_risk_score
 
 
 def aggregate_findings(state):
@@ -28,9 +28,9 @@ def aggregate_findings(state):
                     break
         if not is_dup:
             ranked.append(item)
-    risk_score = min(100, sum(SEVERITY_WEIGHT.get(item.get("severity", "info"), 0) for item in ranked) / 3)
+    risk_score = calculate_risk_score(ranked)
     summary = "No actionable security, performance, or style findings were detected."
     if ranked:
         top = ranked[0]
         summary = f"Detected {len(ranked)} finding(s). Highest priority: {top.get('severity')} {top.get('category')} issue, {top.get('title')}."
-    return {"findings": ranked, "risk_score": round(risk_score, 2), "summary": summary}
+    return {"findings": ranked, "risk_score": risk_score, "summary": summary}

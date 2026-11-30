@@ -6,8 +6,10 @@ from typing import Any
 
 import structlog
 
-from graph.state import GraphState
+from graph.state import GraphState, merge_findings
 from llm.groq import groq_json, request_id_var, token_usage_var
+
+CATEGORY_AGENTS = ("security", "performance", "style")
 
 logger = structlog.get_logger()
 
@@ -66,67 +68,83 @@ async def supervisor_node(state: GraphState) -> GraphState:
     return {"agent_plan": plan}
 
 
-async def security_node(state: GraphState) -> GraphState:
+async def _run_category_node(agent_name: str, loader, state: GraphState) -> dict[str, Any]:
     req_id = request_id_var.get()
+    started_at = datetime.now(timezone.utc).isoformat()
     start_time = time.perf_counter()
     tokens_before = token_usage_var.get()
     findings = []
-    if "security" in state.get("agent_plan", []):
-        from graph.agents.security import security_agent
-        findings = await security_agent(state)
+    dep_latency = 0
+    status = "skipped"
+    error_msg = None
+
+    if agent_name in state.get("agent_plan", []):
+        # Pass an isolated shallow copy so concurrent agents never mutate shared state.
+        local_state = {**state, "dependency_latency_ms": 0}
+        try:
+            agent_fn = loader()
+            findings = await agent_fn(local_state)
+            dep_latency = int(local_state.get("dependency_latency_ms", 0) or 0)
+            status = "completed"
+        except Exception as exc:
+            status = "failed"
+            error_msg = str(exc)
+            logger.exception("Category agent failed", agent=agent_name, request_id=req_id, error=error_msg)
+
+    completed_at = datetime.now(timezone.utc).isoformat()
     duration = int((time.perf_counter() - start_time) * 1000)
     tokens_used = token_usage_var.get() - tokens_before
     logger.info(
         "Agent completed",
-        agent="security",
+        agent=agent_name,
+        status=status,
         request_id=req_id,
         latency_ms=duration,
         token_usage=tokens_used,
-        findings_count=len(findings)
+        findings_count=len(findings),
     )
-    return {"findings": findings}
+    run_entry: dict[str, Any] = {
+        "agent": agent_name,
+        "status": status,
+        "started_at": started_at,
+        "completed_at": completed_at,
+        "duration_ms": duration,
+        "finding_count": len(findings),
+    }
+    if error_msg:
+        run_entry["error"] = error_msg
+    return {
+        "findings": findings,
+        "dependency_latency_ms": dep_latency,
+        "agent_runs": {agent_name: run_entry},
+    }
 
 
-async def performance_node(state: GraphState) -> GraphState:
-    req_id = request_id_var.get()
-    start_time = time.perf_counter()
-    tokens_before = token_usage_var.get()
-    findings = []
-    if "performance" in state.get("agent_plan", []):
-        from graph.agents.performance import performance_agent
-        findings = await performance_agent(state)
-    duration = int((time.perf_counter() - start_time) * 1000)
-    tokens_used = token_usage_var.get() - tokens_before
-    logger.info(
-        "Agent completed",
-        agent="performance",
-        request_id=req_id,
-        latency_ms=duration,
-        token_usage=tokens_used,
-        findings_count=len(findings)
-    )
-    return {"findings": findings}
+def _load_security_agent():
+    from graph.agents.security import security_agent
+    return security_agent
 
 
-async def style_node(state: GraphState) -> GraphState:
-    req_id = request_id_var.get()
-    start_time = time.perf_counter()
-    tokens_before = token_usage_var.get()
-    findings = []
-    if "style" in state.get("agent_plan", []):
-        from graph.agents.style import style_agent
-        findings = await style_agent(state)
-    duration = int((time.perf_counter() - start_time) * 1000)
-    tokens_used = token_usage_var.get() - tokens_before
-    logger.info(
-        "Agent completed",
-        agent="style",
-        request_id=req_id,
-        latency_ms=duration,
-        token_usage=tokens_used,
-        findings_count=len(findings)
-    )
-    return {"findings": findings}
+def _load_performance_agent():
+    from graph.agents.performance import performance_agent
+    return performance_agent
+
+
+def _load_style_agent():
+    from graph.agents.style import style_agent
+    return style_agent
+
+
+async def security_node(state: GraphState) -> dict[str, Any]:
+    return await _run_category_node("security", _load_security_agent, state)
+
+
+async def performance_node(state: GraphState) -> dict[str, Any]:
+    return await _run_category_node("performance", _load_performance_agent, state)
+
+
+async def style_node(state: GraphState) -> dict[str, Any]:
+    return await _run_category_node("style", _load_style_agent, state)
 
 
 async def aggregator_node(state: GraphState) -> GraphState:
@@ -165,6 +183,12 @@ async def github_poster_node(state: GraphState) -> GraphState:
     return result
 
 
+def route_agents(state: GraphState) -> list[str]:
+    plan = state.get("agent_plan", list(CATEGORY_AGENTS))
+    selected = [agent for agent in CATEGORY_AGENTS if agent in plan]
+    return selected or ["aggregator"]
+
+
 def get_graph():
     global GRAPH
     if GRAPH is not None:
@@ -181,9 +205,9 @@ def get_graph():
     workflow.add_node("aggregator", aggregator_node)
     workflow.add_node("github_poster", github_poster_node)
     workflow.add_edge(START, "supervisor")
-    workflow.add_edge("supervisor", "security")
-    workflow.add_edge("security", "performance")
-    workflow.add_edge("performance", "style")
+    workflow.add_conditional_edges("supervisor", route_agents, ["security", "performance", "style", "aggregator"])
+    workflow.add_edge("security", "aggregator")
+    workflow.add_edge("performance", "aggregator")
     workflow.add_edge("style", "aggregator")
     workflow.add_edge("aggregator", "github_poster")
     workflow.add_edge("github_poster", END)
@@ -200,26 +224,34 @@ async def run_review(payload: dict[str, Any]) -> dict[str, Any]:
         "files": payload.get("files", []),
         "diff": payload.get("diff", ""),
         "findings": [],
+        "agent_runs": {},
+        "dependency_latency_ms": 0,
     }
     graph = get_graph()
     if graph is not None:
         final_state = await graph.ainvoke(state)
     else:
-        from graph.agents.security import security_agent
-        from graph.agents.performance import performance_agent
-        from graph.agents.style import style_agent
         from graph.nodes.aggregator import aggregate_findings
         from graph.nodes.github_poster import prepare_github_post
         state.update(await supervisor_node(state))
-        plan = state.get("agent_plan", ["security", "performance", "style"])
-        agent_findings = []
-        if "security" in plan:
-            agent_findings.extend(await security_agent(state))
-        if "performance" in plan:
-            agent_findings.extend(await performance_agent(state))
-        if "style" in plan:
-            agent_findings.extend(await style_agent(state))
-        state["findings"] = agent_findings
+        plan = state.get("agent_plan", list(CATEGORY_AGENTS))
+        node_map = {
+            "security": security_node,
+            "performance": performance_node,
+            "style": style_node,
+        }
+        selected_nodes = [node_map[agent](state) for agent in CATEGORY_AGENTS if agent in plan]
+        node_results = await asyncio.gather(*selected_nodes) if selected_nodes else []
+        merged_findings = []
+        merged_runs: dict[str, dict[str, Any]] = {}
+        total_dep_latency = 0
+        for res in node_results:
+            merged_findings = merge_findings(merged_findings, res.get("findings", []))
+            merged_runs.update(res.get("agent_runs", {}))
+            total_dep_latency += int(res.get("dependency_latency_ms", 0) or 0)
+        state["findings"] = merged_findings
+        state["agent_runs"] = merged_runs
+        state["dependency_latency_ms"] = total_dep_latency
         state.update(aggregate_findings(state))
         state.update(await prepare_github_post(state))
         final_state = state
@@ -243,17 +275,22 @@ async def run_review(payload: dict[str, Any]) -> dict[str, Any]:
         dependency_latency_ms=dep_latency,
         planned=list(planned)
     )
-    agent_runs = [
-        {
-            "agent": agent,
-            "status": "completed" if agent in planned else "skipped",
-            "started_at": started.isoformat(),
-            "completed_at": completed.isoformat(),
-            "duration_ms": duration_ms,
-            "finding_count": len([item for item in findings if item.get("category") == agent]),
-        }
-        for agent in ["security", "performance", "style"]
-    ]
+    recorded_runs = final_state.get("agent_runs", {})
+    agent_runs = []
+    for agent in CATEGORY_AGENTS:
+        if agent in recorded_runs:
+            run_data = dict(recorded_runs[agent])
+            run_data["finding_count"] = len([item for item in findings if item.get("category") == agent])
+            agent_runs.append(run_data)
+        else:
+            agent_runs.append({
+                "agent": agent,
+                "status": "completed" if agent in planned else "skipped",
+                "started_at": started.isoformat(),
+                "completed_at": completed.isoformat(),
+                "duration_ms": 0 if agent not in planned else duration_ms,
+                "finding_count": len([item for item in findings if item.get("category") == agent]),
+            })
     summary = final_state.get("summary", "Review complete.")
     if not findings and actual_code_chars < 15 and diff_chars < 15:
         summary = "Warning: Empty or near-empty diff detected for this pull request. No files could be analyzed."

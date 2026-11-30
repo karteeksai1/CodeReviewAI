@@ -84,7 +84,8 @@ async def groq_json(system: str, user: str, *, temperature: float = 0.1, is_warm
         import re
         global groq_semaphore
         if groq_semaphore is None:
-            groq_semaphore = asyncio.Semaphore(1)
+            concurrency = max(1, int(os.getenv("GROQ_MAX_CONCURRENCY", "3")))
+            groq_semaphore = asyncio.Semaphore(concurrency)
         payload = {
             "model": os.getenv("GROQ_MODEL", "openai/gpt-oss-20b"),
             "temperature": temperature,
