@@ -167,7 +167,12 @@ def iter_source_files(repo_path):
             yield path
 
 
+def normalize_namespace(namespace: str) -> str:
+    return (namespace or "").replace("/", "__")
+
+
 async def index_repository(repo_path, namespace):
+    namespace = normalize_namespace(namespace)
     local_path = repo_path
     if "/" in repo_path and not os.path.isabs(repo_path) and not repo_path.startswith("."):
         local_path = os.path.join(os.path.dirname(__file__), "repos", repo_path)
@@ -193,6 +198,10 @@ async def index_repository(repo_path, namespace):
     client = get_pinecone()
     if client and vectors:
         idx = client.Index(os.getenv("PINECONE_INDEX"))
+        try:
+            idx.delete(delete_all=True, namespace=namespace)
+        except Exception:
+            pass
         for i in range(0, len(vectors), 100):
             batch = vectors[i:i+100]
             try:
@@ -254,6 +263,7 @@ async def decrement_rag_calls(success=True):
 
 
 async def retrieve_context(namespace, query, limit=3, extension=None):
+    namespace = normalize_namespace(namespace)
     client = get_pinecone()
     if not client:
         return []

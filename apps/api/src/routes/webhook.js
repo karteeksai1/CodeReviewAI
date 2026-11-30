@@ -1,7 +1,7 @@
 import crypto from "crypto";
 import express from "express";
 import { config } from "../config.js";
-import { enqueueReview } from "../queue/index.js";
+import { enqueueIndexing, enqueueReview } from "../queue/index.js";
 import { logger } from "../logger.js";
 import { MissingInstallationIdError } from "../errors.js";
 
@@ -40,7 +40,10 @@ webhookRouter.post("/", express.raw({ type: "*/*", limit: "5mb" }), async (req, 
       logger.error({ deliveryId, eventName }, "Webhook payload missing installation.id");
       throw new MissingInstallationIdError();
     }
-    const job = await enqueueReview(eventName, payload);
+    const isMergedPr = eventName === "pull_request" && payload.action === "closed" && payload.pull_request?.merged === true;
+    const job = isMergedPr
+      ? await enqueueIndexing(payload)
+      : await enqueueReview(eventName, payload);
     res.status(202).json({ accepted: true, queued: true, jobId: job?.id, deliveryId });
   } catch (err) {
     next(err);
@@ -49,7 +52,10 @@ webhookRouter.post("/", express.raw({ type: "*/*", limit: "5mb" }), async (req, 
 
 function shouldQueue(eventName, payload) {
   if (eventName === "pull_request") {
-    return ["opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft"].includes(payload.action);
+    if (["opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft"].includes(payload.action)) {
+      return true;
+    }
+    return payload.action === "closed" && payload.pull_request?.merged === true;
   }
   if (eventName === "pull_request_review") return payload.action === "submitted";
   if (eventName === "issue_comment") {

@@ -22,7 +22,7 @@ export const reviewQueue = new Queue(REVIEW_QUEUE_NAME, {
 
 export const reviewQueueEvents = new QueueEvents(REVIEW_QUEUE_NAME, { connection });
 
-const PRIORITY = { pull_request: 2, push: 5, pull_request_review: 6, draftPullRequest: 8 };
+const PRIORITY = { pull_request: 2, push: 5, pull_request_review: 6, draftPullRequest: 8, indexing: 9 };
 
 export async function enqueueReview(eventName, payload) {
   const priority = eventName === "pull_request" && payload.pull_request?.draft
@@ -36,4 +36,19 @@ export async function enqueueReview(eventName, payload) {
     payload.action === "reopened" ? "reopened" : ""
   ].filter(Boolean).join("-");
   return reviewQueue.add("review", { eventName, payload, enqueuedAt: new Date().toISOString() }, { jobId: dedupeId, priority });
+}
+
+export async function enqueueIndexing(payload) {
+  const mergeSha = payload.pull_request?.merge_commit_sha || payload.pull_request?.head?.sha || Date.now();
+  const dedupeId = [
+    "index",
+    payload.repository?.full_name,
+    payload.pull_request?.number,
+    mergeSha
+  ].filter(Boolean).join("-");
+  return reviewQueue.add(
+    "index",
+    { eventName: "pull_request", payload, enqueuedAt: new Date().toISOString() },
+    { jobId: dedupeId, priority: PRIORITY.indexing }
+  );
 }

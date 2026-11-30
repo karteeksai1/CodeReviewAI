@@ -4,9 +4,9 @@
 import { Worker } from "bullmq";
 import crypto from "crypto";
 import { config } from "../config.js";
-import { createReview, initDb, insertFindings, query, updateReview, upsertAgentRuns, upsertPullRequest, upsertRepository } from "../db/index.js";
+import { createIndexingJob, createReview, initDb, insertFindings, query, updateIndexingJob, updateReview, upsertAgentRuns, upsertPullRequest, upsertRepository } from "../db/index.js";
 import { logger } from "../logger.js";
-import { requestAgentReview } from "../services/agent-bridge.js";
+import { requestAgentIndex, requestAgentReview } from "../services/agent-bridge.js";
 import { fetchPullRequestContext, postReviewSummary } from "../services/github.js";
 import { runDeterministicChecks, deduplicateFindings, normalizeCategory } from "../services/deterministic-checks.js";
 import { connection, REVIEW_QUEUE_NAME } from "./index.js";
@@ -28,24 +28,80 @@ function isNonRetryableError(err) {
   return false;
 }
 
+async function resolveRepoUserId(fullName, installationId) {
+  const repoRes = await query("select user_id from repositories where full_name = $1", [fullName]).catch(() => ({ rows: [] }));
+  if (repoRes.rows[0]?.user_id) {
+    return repoRes.rows[0].user_id;
+  }
+  if (installationId) {
+    const res = await query("select user_id from repositories where installation_id = $1 and user_id is not null limit 1", [installationId]).catch(() => ({ rows: [] }));
+    if (res.rows[0]) return res.rows[0].user_id;
+  }
+  return null;
+}
+
+async function handleIndexingJob(job, payload) {
+  const repository = payload.repository;
+  const pullRequest = payload.pull_request;
+  const installationId = payload.installation?.id;
+  if (!repository?.full_name || !pullRequest?.merged) {
+    return { skipped: true };
+  }
+  if (repository.default_branch && pullRequest.base?.ref && pullRequest.base.ref !== repository.default_branch) {
+    logger.info({ jobId: job.id, repository: repository.full_name, baseRef: pullRequest.base.ref }, "skipping index refresh for non-default branch merge");
+    return { skipped: true, reason: "non-default-branch" };
+  }
+
+  const userId = await resolveRepoUserId(repository.full_name, installationId);
+  await upsertRepository(repository, installationId, userId);
+  const indexingJob = await createIndexingJob(repository.full_name, userId);
+
+  try {
+    await updateIndexingJob(indexingJob?.id, { status: "indexing", message: `Refreshing index after PR #${pullRequest.number} merge` });
+    const result = await requestAgentIndex({
+      repoPath: repository.full_name,
+      namespace: repository.full_name.replace("/", "__"),
+      requestId: String(job.id),
+      onProgress: async (status) => {
+        await updateIndexingJob(indexingJob?.id, { status });
+      }
+    });
+    await updateIndexingJob(indexingJob?.id, {
+      status: "completed",
+      chunks: result.chunks,
+      embedded: result.chunks,
+      message: `Codebase index refreshed after PR #${pullRequest.number} merge`
+    });
+    logger.info({ jobId: job.id, repository: repository.full_name, chunks: result.chunks }, "merged PR index refresh completed");
+    return { indexed: true, chunks: result.chunks, namespace: result.namespace };
+  } catch (err) {
+    const message = err.message || String(err);
+    if (isNonRetryableError(err)) {
+      try {
+        await job.discard();
+      } catch (discardErr) {
+        logger.error({ jobId: job.id, err: discardErr }, "failed to discard indexing job");
+      }
+    }
+    await updateIndexingJob(indexingJob?.id, { status: "failed", message });
+    throw err;
+  }
+}
+
 const worker = new Worker(REVIEW_QUEUE_NAME, async (job) => {
-  logger.info({ jobId: job.id }, "job received");
+  logger.info({ jobId: job.id, jobName: job.name }, "job received");
   const { eventName, payload } = job.data;
+  if (job.name === "index" || (eventName === "pull_request" && payload.action === "closed" && payload.pull_request?.merged === true)) {
+    return handleIndexingJob(job, payload);
+  }
   if (eventName !== "pull_request") return { skipped: true };
 
   const repository = payload.repository;
   const pullRequest = payload.pull_request;
   const installationId = payload.installation?.id;
   const [owner, repo] = repository.full_name.split("/");
-  
-  let userId = null;
-  const repoRes = await query("select user_id from repositories where full_name = $1", [repository.full_name]).catch(() => ({ rows: [] }));
-  if (repoRes.rows[0]?.user_id) {
-    userId = repoRes.rows[0].user_id;
-  } else if (installationId) {
-    const res = await query("select user_id from repositories where installation_id = $1 and user_id is not null limit 1", [installationId]).catch(() => ({ rows: [] }));
-    if (res.rows[0]) userId = res.rows[0].user_id;
-  }
+
+  const userId = await resolveRepoUserId(repository.full_name, installationId);
   
   const repoRow = await upsertRepository(repository, installationId, userId);
   const prRow = await upsertPullRequest(repoRow?.id, pullRequest);

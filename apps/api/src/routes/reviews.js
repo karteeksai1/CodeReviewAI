@@ -172,7 +172,7 @@ reviewsRouter.post("/indexing", requireJwt, rateLimiter({ windowMs: 60 * 1000, m
           },
           body: JSON.stringify({
             repo_path: repository,
-            namespace: repository
+            namespace: repository.replace("/", "__")
           })
         });
         if (!response.ok) {
