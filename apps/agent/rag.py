@@ -392,6 +392,150 @@ def parse_file_symbols_and_refs(rel_path: str, text: str) -> dict:
     return {"definitions": [], "imported_symbols": [], "imports": [], "reexports": [], "calls": []}
 
 
+def _resolve_module_path(caller_file: str, module_spec: str, known_files: set[str]) -> str | None:
+    """Resolve a relative JS/TS or Python module specifier to a repository file path."""
+    if not module_spec:
+        return None
+    caller_dir = Path(caller_file).parent
+    candidates = []
+    if module_spec.startswith("."):
+        rel_base = os.path.normpath(str(caller_dir / module_spec))
+        candidates.extend([
+            rel_base,
+            f"{rel_base}.py", f"{rel_base}.js", f"{rel_base}.jsx", f"{rel_base}.ts", f"{rel_base}.tsx",
+            f"{rel_base}/index.js", f"{rel_base}/index.ts", f"{rel_base}/__init__.py",
+        ])
+    else:
+        dotted = module_spec.replace(".", "/")
+        candidates.extend([
+            dotted,
+            f"{dotted}.py", f"{dotted}.js", f"{dotted}.ts",
+            f"{dotted}/__init__.py", f"{dotted}/index.js", f"{dotted}/index.ts",
+        ])
+    for cand in candidates:
+        norm = cand.lstrip("./")
+        if norm in known_files:
+            return norm
+    # Suffix fallback for Python package roots (e.g. "app.services.cart" -> "apps/agent/services/cart.py")
+    suffix_py = f"{module_spec.replace('.', '/')}.py"
+    for kf in known_files:
+        if kf == suffix_py or kf.endswith(f"/{suffix_py}"):
+            return kf
+    return None
+
+
+def _resolve_exported_symbol(
+    target_file: str,
+    symbol_name: str,
+    parsed_files: dict[str, dict],
+    known_files: set[str],
+    depth: int = 0,
+) -> tuple[str | None, str | None]:
+    """Follow definitions and re-exports (with aliases) up to depth 4."""
+    if not target_file or target_file not in parsed_files or depth > 4:
+        return None, None
+    parsed = parsed_files[target_file]
+    for d in parsed.get("definitions", []):
+        if d["name"] == symbol_name:
+            return target_file, d.get("qualified_name") or f"{_module_name(target_file)}.{symbol_name}"
+    for reexp in parsed.get("reexports", []):
+        if reexp["exported_name"] == symbol_name or reexp["exported_name"] == "*":
+            next_file = _resolve_module_path(target_file, reexp["source_module"], known_files)
+            next_sym = symbol_name if reexp["imported_name"] == "*" else reexp["imported_name"]
+            res_file, res_qname = _resolve_exported_symbol(next_file, next_sym, parsed_files, known_files, depth + 1)
+            if res_qname:
+                return res_file, res_qname
+    return None, None
+
+
+def build_repo_symbol_graph(parsed_files: dict[str, dict]) -> dict:
+    """Resolve cross-file imports, aliases, re-exports, and calls into structured reference records."""
+    known_files = set(parsed_files.keys())
+    resolved_imports_by_file: dict[str, dict[str, dict]] = {}
+    references_by_file: dict[str, list[dict]] = {}
+
+    for caller_file, parsed in parsed_files.items():
+        local_bindings: dict[str, dict] = {}
+        for d in parsed.get("definitions", []):
+            local_bindings[d["name"]] = {
+                "target_file": caller_file,
+                "target_symbol": d.get("qualified_name"),
+                "target_name": d["name"],
+                "via_import": None,
+            }
+
+        for imp in parsed.get("imports", []):
+            target_file = _resolve_module_path(caller_file, imp.get("source_module", ""), known_files)
+            local_name = imp.get("local_name")
+            imported_name = imp.get("imported_name")
+            if not target_file or not local_name:
+                continue
+            if imported_name == "*":
+                local_bindings[local_name] = {
+                    "target_file": target_file,
+                    "target_symbol": _module_name(target_file),
+                    "target_name": "*",
+                    "via_import": local_name,
+                }
+            else:
+                res_file, res_qname = _resolve_exported_symbol(target_file, imported_name, parsed_files, known_files)
+                local_bindings[local_name] = {
+                    "target_file": res_file or target_file,
+                    "target_symbol": res_qname or f"{_module_name(target_file)}.{imported_name}",
+                    "target_name": imported_name,
+                    "via_import": local_name,
+                }
+
+        resolved_imports_by_file[caller_file] = local_bindings
+        file_refs = []
+        for call in parsed.get("calls", []):
+            call_name = call["name"]
+            receiver = call.get("receiver")
+            line = call["line"]
+            binding = None
+            target_symbol = None
+            target_file = None
+
+            if receiver and receiver in local_bindings:
+                binding = local_bindings[receiver]
+                target_file = binding["target_file"]
+                # Check if target_file defines `receiver.call_name` or `call_name`
+                res_file, res_qname = _resolve_exported_symbol(target_file, call_name, parsed_files, known_files)
+                target_file = res_file or target_file
+                target_symbol = res_qname or f"{_module_name(target_file)}.{receiver}.{call_name}"
+            elif not receiver and call_name in local_bindings:
+                binding = local_bindings[call_name]
+                target_file = binding["target_file"]
+                target_symbol = binding["target_symbol"]
+
+            if binding and target_symbol:
+                file_refs.append({
+                    "caller_file": caller_file,
+                    "target_file": target_file,
+                    "target_symbol": target_symbol,
+                    "call_name": call_name,
+                    "line": line,
+                    "via_import": binding.get("via_import"),
+                    "status": "resolved",
+                })
+            else:
+                file_refs.append({
+                    "caller_file": caller_file,
+                    "target_file": None,
+                    "target_symbol": None,
+                    "call_name": call_name,
+                    "line": line,
+                    "via_import": None,
+                    "status": "unresolved",
+                })
+        references_by_file[caller_file] = file_refs
+
+    return {
+        "imports_by_file": resolved_imports_by_file,
+        "references_by_file": references_by_file,
+    }
+
+
 def parse_changed_symbols(path: str, patch: str) -> list[dict]:
     """Parse a diff patch to identify changed/removed symbols and their new signatures."""
     lang = get_file_language(path)
@@ -556,12 +700,21 @@ async def index_repository(repo_path, namespace):
             except Exception:
                 pass
     vectors = []
+    file_entries = []
+    parsed_files = {}
     for source_file in iter_source_files(local_path):
         rel_path = str(Path(source_file).relative_to(local_path))
         text = source_file.read_text(encoding="utf8", errors="ignore")
         ext = Path(source_file).suffix.lower()
         parsed = parse_file_symbols_and_refs(rel_path, text)
+        parsed_files[rel_path] = parsed
+        file_entries.append((rel_path, text, ext, parsed))
+
+    symbol_graph = build_repo_symbol_graph(parsed_files)
+
+    for rel_path, text, ext, parsed in file_entries:
         imported_symbols = parsed["imported_symbols"][:50]
+        file_refs = symbol_graph["references_by_file"].get(rel_path, [])
         for index, (chunk, start_line, end_line) in enumerate(chunk_text_with_lines(text)):
             chunk_with_path = f"File: {rel_path}\n{chunk}"
             overlapping_defs = [
@@ -572,10 +725,17 @@ async def index_repository(repo_path, namespace):
             qualified_symbols = list(dict.fromkeys(d["qualified_name"] for d in overlapping_defs if d.get("qualified_name")))[:30]
             symbol_signatures = [f"{d['name']}: {d['signature']}" for d in overlapping_defs[:10]]
             enclosing_symbols = list(dict.fromkeys(d["enclosing"] for d in overlapping_defs if d.get("enclosing")))[:15]
-            called_symbols = list(dict.fromkeys(
-                c["name"] for c in parsed["calls"]
-                if start_line <= c["line"] <= end_line
+            chunk_refs = [ref for ref in file_refs if start_line <= ref["line"] <= end_line]
+            called_symbols = list(dict.fromkeys(ref["call_name"] for ref in chunk_refs))[:60]
+            resolved_calls = list(dict.fromkeys(
+                ref["target_symbol"] for ref in chunk_refs
+                if ref["status"] == "resolved" and ref.get("target_symbol")
             ))[:60]
+            resolved_call_records = [
+                f"{rel_path} -> imports {ref['via_import'] or ref['call_name']} -> calls {ref['target_symbol']} at line {ref['line']}"
+                for ref in chunk_refs
+                if ref["status"] == "resolved" and ref.get("target_symbol")
+            ][:20]
             vectors.append({
                 "id": f"{rel_path}:{index}".replace("/", "__"),
                 "values": await embed_text(chunk_with_path),
@@ -590,6 +750,8 @@ async def index_repository(repo_path, namespace):
                     "enclosing_symbols": enclosing_symbols,
                     "imported_symbols": imported_symbols,
                     "called_symbols": called_symbols,
+                    "resolved_calls": resolved_calls,
+                    "resolved_call_records": resolved_call_records,
                     "bm25_terms": tokenize(chunk_with_path)[:300],
                     "text": chunk_with_path[:3500],
                     "extension": ext,
