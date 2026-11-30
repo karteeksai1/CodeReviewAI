@@ -31,6 +31,41 @@ JS_KEYWORDS = {
     "typeof", "instanceof", "yield"
 }
 
+QUERY_STOPWORDS = JS_KEYWORDS | {
+    "def", "from", "self", "none", "true", "false", "async", "with", "try",
+    "except", "else", "elif", "pass", "raise", "and", "not", "null",
+    "undefined", "this", "new", "throw", "then", "void", "public", "private",
+    "static", "final", "int", "str", "bool", "float", "list", "dict",
+}
+
+
+def build_retrieval_query(file: dict, focus_terms: str = "", max_snippet_chars: int = 500) -> str:
+    path = (file or {}).get("path", "") or ""
+    patch = (file or {}).get("patch", "") or ""
+    changed_lines = []
+    identifiers = []
+    seen_ids = set()
+
+    for line in patch.splitlines():
+        if line.startswith(("+++", "---", "@@")):
+            continue
+        if line.startswith(("+", "-")):
+            clean = line[1:].strip()
+            if not clean:
+                continue
+            changed_lines.append(clean)
+            for ident in re.findall(r"[a-zA-Z_][a-zA-Z0-9_]{2,}", clean):
+                if ident.lower() in QUERY_STOPWORDS or ident in seen_ids:
+                    continue
+                seen_ids.add(ident)
+                identifiers.append(ident)
+                if len(identifiers) >= 20:
+                    break
+
+    snippet = "\n".join(changed_lines)[:max_snippet_chars].strip()
+    parts = [part for part in (path, " ".join(identifiers), focus_terms.strip(), snippet) if part]
+    return "\n".join(parts)
+
 
 def get_file_language(path: str) -> str | None:
     ext = Path(path).suffix.lower()
@@ -195,10 +230,11 @@ async def index_repository(repo_path, namespace):
         text = source_file.read_text(encoding="utf8", errors="ignore")
         ext = Path(source_file).suffix.lower()
         for index, chunk in enumerate(chunk_text(text)):
+            chunk_with_path = f"File: {rel_path}\n{chunk}"
             vectors.append({
                 "id": f"{rel_path}:{index}".replace("/", "__"),
-                "values": await embed_text(chunk),
-                "metadata": {"path": rel_path, "chunk_index": index, "bm25_terms": tokenize(chunk)[:300], "text": chunk[:3500], "extension": ext},
+                "values": await embed_text(chunk_with_path),
+                "metadata": {"path": rel_path, "chunk_index": index, "bm25_terms": tokenize(chunk_with_path)[:300], "text": chunk_with_path[:3500], "extension": ext},
             })
     client = get_pinecone()
     if client and vectors:

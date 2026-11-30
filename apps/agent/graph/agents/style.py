@@ -4,7 +4,7 @@ import structlog
 
 from graph.agents.common import finding, iter_added_lines
 from llm.groq import diff_excerpt, groq_json, normalize_findings
-from rag import retrieve_context
+from rag import build_retrieval_query, retrieve_context
 
 logger = structlog.get_logger()
 
@@ -16,16 +16,21 @@ async def style_agent(state):
     return_indent_by_path = {}
     declared_by_path = collect_declared_identifiers(state.get("files", []))
 
-    unique_files = {file.get("path") for file in state.get("files", []) if file.get("path") and file.get("status") != "removed"}
+    files_by_path = {
+        file.get("path"): file
+        for file in state.get("files", [])
+        if file.get("path") and file.get("status") != "removed"
+    }
     file_contexts = {}
 
-    async def fetch_file_context(path):
+    async def fetch_file_context(path, file_obj):
         try:
-            return path, await retrieve_context(namespace, f"{path} style standards naming", limit=5)
+            query = build_retrieval_query(file_obj, "style standards naming")
+            return path, await retrieve_context(namespace, query, limit=5)
         except Exception:
             return path, []
 
-    results = await asyncio.gather(*(fetch_file_context(path) for path in unique_files))
+    results = await asyncio.gather(*(fetch_file_context(path, file_obj) for path, file_obj in files_by_path.items()))
     for path, ctx in results:
         file_contexts[path] = ctx
         contexts.extend([c.get("text") for c in ctx if c.get("text")])

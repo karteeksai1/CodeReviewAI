@@ -6,7 +6,7 @@ import structlog
 
 from graph.agents.common import finding, iter_added_lines
 from llm.groq import diff_excerpt, groq_json, normalize_findings
-from rag import retrieve_context, get_file_language, detect_signature_changes
+from rag import build_retrieval_query, retrieve_context, get_file_language, detect_signature_changes
 
 logger = structlog.get_logger()
 
@@ -17,16 +17,21 @@ async def performance_agent(state):
     namespace = state.get("repository", {}).get("fullName", "").replace("/", "__")
     loop_indent_by_path = {}
 
-    unique_files = {file.get("path") for file in state.get("files", []) if file.get("path") and file.get("status") != "removed"}
+    files_by_path = {
+        file.get("path"): file
+        for file in state.get("files", [])
+        if file.get("path") and file.get("status") != "removed"
+    }
     file_contexts = {}
 
-    async def fetch_file_context(path):
+    async def fetch_file_context(path, file_obj):
         try:
-            return path, await retrieve_context(namespace, f"{path} performance loop query", limit=5)
+            query = build_retrieval_query(file_obj, "performance loop query")
+            return path, await retrieve_context(namespace, query, limit=5)
         except Exception:
             return path, []
 
-    results = await asyncio.gather(*(fetch_file_context(path) for path in unique_files))
+    results = await asyncio.gather(*(fetch_file_context(path, file_obj) for path, file_obj in files_by_path.items()))
     for path, ctx in results:
         file_contexts[path] = ctx
         contexts.extend([c.get("text") for c in ctx if c.get("text")])
