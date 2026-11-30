@@ -5,6 +5,11 @@ import httpx
 import subprocess
 from pathlib import Path
 
+try:
+    from rank_bm25 import BM25Okapi
+except ImportError:
+    BM25Okapi = None
+
 
 try:
     from dotenv import load_dotenv
@@ -262,6 +267,43 @@ async def decrement_rag_calls(success=True):
                 await report_status("rag", "ok" if success else "down")
 
 
+def _normalize_scores(scores: list[float]) -> list[float]:
+    if not scores:
+        return []
+    min_s = min(scores)
+    max_s = max(scores)
+    if max_s == min_s:
+        return [1.0 if max_s > 0 else 0.0 for _ in scores]
+    span = max_s - min_s
+    return [(s - min_s) / span for s in scores]
+
+
+def _rerank_with_bm25(matches, query: str, limit: int) -> list[dict]:
+    if not matches:
+        return []
+    query_tokens = tokenize(query)
+    dense_scores = [float(getattr(m, "score", 0.0) or 0.0) for m in matches]
+
+    if BM25Okapi is not None and query_tokens:
+        tokenized_corpus = [tokenize((m.metadata or {}).get("text", "")) or ["__empty__"] for m in matches]
+        bm25 = BM25Okapi(tokenized_corpus)
+        bm25_scores = [float(s) for s in bm25.get_scores(query_tokens)]
+        norm_bm25 = _normalize_scores(bm25_scores)
+        combined_scores = [0.6 * max(0.0, min(1.0, d)) + 0.4 * b for d, b in zip(dense_scores, norm_bm25)]
+    else:
+        combined_scores = dense_scores
+
+    ranked = sorted(zip(matches, combined_scores), key=lambda pair: pair[1], reverse=True)[:limit]
+    return [
+        {
+            "path": (match.metadata or {}).get("path"),
+            "text": ((match.metadata or {}).get("text", "") or "")[:600],
+            "score": score,
+        }
+        for match, score in ranked
+    ]
+
+
 async def retrieve_context(namespace, query, limit=3, extension=None):
     namespace = normalize_namespace(namespace)
     client = get_pinecone()
@@ -270,18 +312,17 @@ async def retrieve_context(namespace, query, limit=3, extension=None):
     await increment_rag_calls()
     success = False
     try:
-        q_filter = {"bm25_terms": {"$in": tokenize(query)[:20]}}
+        query_kwargs = {
+            "namespace": namespace,
+            "vector": await embed_text(query),
+            "top_k": max(limit * 5, 20),
+            "include_metadata": True,
+        }
         if extension:
-            q_filter["extension"] = {"$eq": extension}
-        result = client.Index(os.getenv("PINECONE_INDEX")).query(
-            namespace=namespace,
-            vector=await embed_text(query),
-            top_k=limit,
-            include_metadata=True,
-            filter=q_filter,
-        )
+            query_kwargs["filter"] = {"extension": {"$eq": extension}}
+        result = client.Index(os.getenv("PINECONE_INDEX")).query(**query_kwargs)
         success = True
-        return [{"path": match.metadata.get("path"), "text": match.metadata.get("text", "")[:600], "score": match.score} for match in result.matches]
+        return _rerank_with_bm25(result.matches, query, limit)
     except Exception:
         return []
     finally:
