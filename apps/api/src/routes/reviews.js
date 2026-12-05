@@ -182,7 +182,7 @@ reviewsRouter.post("/indexing", requireJwt, rateLimiter({ windowMs: 60 * 1000, m
         await updateIndexingJob(job.id, {
           status: "completed",
           chunks: result.chunks,
-          embedded: result.chunks,
+          embedded: result.embedded ?? result.chunks,
           message: "Codebase indexed successfully"
         });
         logger.info({ jobId: job.id, repository, chunks: result.chunks }, "indexing job completed successfully");

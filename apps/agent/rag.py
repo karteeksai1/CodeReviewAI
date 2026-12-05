@@ -1,4 +1,10 @@
 import ast
+import asyncio
+import json
+import uuid
+import fcntl
+import tempfile
+import time
 import hashlib
 import os
 import re
@@ -668,7 +674,7 @@ def embedding_dimensions() -> int:
     return int(os.getenv("EMBEDDING_DIMENSIONS", "384"))
 
 
-async def embed_text(text: str) -> list[float]:
+async def embed_text(text: str, strict=False) -> list[float]:
     api_key = os.getenv("HUGGINGFACE_API_KEY") or os.getenv("HF_TOKEN")
     model = os.getenv("HUGGINGFACE_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
     if not api_key or api_key == "replace-me":
@@ -685,6 +691,8 @@ async def embed_text(text: str) -> list[float]:
             response.raise_for_status()
         return _pool_embedding(response.json())
     except Exception:
+        if strict:
+            raise
         return stable_hash_embedding(text)
 
 
@@ -742,7 +750,35 @@ def normalize_namespace(namespace: str) -> str:
     return (namespace or "").replace("/", "__")
 
 
+_index_locks = {}
+
+
+def active_namespace(idx, namespace):
+    # Keep the published pointer in Pinecone so readers survive agent restarts.
+    result = idx.fetch(ids=[namespace], namespace="__index_catalog")
+    record = result.vectors.get(namespace)
+    return record.metadata["active_namespace"] if record else namespace
+
+
 async def index_repository(repo_path, namespace):
+    namespace = normalize_namespace(namespace)
+    lock = _index_locks.setdefault(namespace, asyncio.Lock())
+    async with lock:
+        lock_path = Path(tempfile.gettempdir()) / ("codereview-index-" + hashlib.sha256(namespace.encode()).hexdigest())
+        with lock_path.open("a") as handle:
+            while True:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    await asyncio.sleep(0.2)
+            try:
+                return await _index_repository(repo_path, namespace)
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+async def _index_repository(repo_path, namespace):
     namespace = normalize_namespace(namespace)
     local_path = repo_path
     if "/" in repo_path and not os.path.isabs(repo_path) and not repo_path.startswith("."):
@@ -752,7 +788,15 @@ async def index_repository(repo_path, namespace):
             subprocess.run(["git", "clone", f"https://github.com/{repo_path}.git", local_path], check=True)
         else:
             subprocess.run(["git", "-C", local_path, "pull", "--ff-only"], check=True)
+    client = get_pinecone()
+    if not client:
+        raise RuntimeError("Pinecone is required to publish a repository index")
+    idx = client.Index(os.getenv("PINECONE_INDEX"))
+    previous_namespace = active_namespace(idx, namespace)
+    generation = f"{namespace}__{uuid.uuid4().hex}"
     vectors = []
+    embedded = 0
+    reused = 0
     file_entries = []
     parsed_files = {}
     for source_file in iter_source_files(local_path):
@@ -789,12 +833,25 @@ async def index_repository(repo_path, namespace):
                 for ref in chunk_refs
                 if ref["status"] == "resolved" and ref.get("target_symbol")
             ][:20]
+            # Reuse only identical text with the same embedding configuration.
+            profile = (os.getenv("HUGGINGFACE_EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"),
+                       embedding_dimensions(), bool(os.getenv("HUGGINGFACE_API_KEY") or os.getenv("HF_TOKEN")))
+            digest = hashlib.sha256((json.dumps(profile) + chunk_with_path).encode()).hexdigest()
+            vector_id = f"{rel_path}:{index}".replace("/", "__")
+            existing = idx.fetch(ids=[vector_id], namespace=previous_namespace).vectors.get(vector_id)
+            if existing and existing.metadata.get("content_hash") == digest:
+                values = existing.values
+                reused += 1
+            else:
+                values = await embed_text(chunk_with_path, strict=True)
+                embedded += 1
             vectors.append({
                 "id": f"{rel_path}:{index}".replace("/", "__"),
-                "values": await embed_text(chunk_with_path),
+                "values": values,
                 "metadata": {
                     "path": rel_path,
                     "chunk_index": index,
+                    "content_hash": digest,
                     "start_line": start_line,
                     "end_line": end_line,
                     "defined_symbols": defined_symbols,
@@ -810,20 +867,25 @@ async def index_repository(repo_path, namespace):
                     "extension": ext,
                 },
             })
-    client = get_pinecone()
-    if client:
-        idx = client.Index(os.getenv("PINECONE_INDEX"))
-        try:
-            idx.delete(delete_all=True, namespace=namespace)
-        except Exception as exc:
-            status = getattr(exc, "status", None)
-            msg = str(exc).lower()
-            if status != 404 and "not found" not in msg and "404" not in msg:
-                raise
-        for i in range(0, len(vectors), 100):
-            batch = vectors[i:i+100]
-            idx.upsert(vectors=batch, namespace=namespace)
-    return {"namespace": namespace, "chunks": len(vectors), "pinecone": bool(client)}
+    # Publish a complete immutable generation. Removed/renamed chunks are absent.
+    for i in range(0, len(vectors), 100):
+        idx.upsert(vectors=vectors[i:i + 100], namespace=generation)
+    # Pinecone writes are eventually consistent: wait for every record to be readable.
+    deadline = time.monotonic() + 120
+    for i in range(0, len(vectors), 100):
+        ids = [v["id"] for v in vectors[i:i + 100]]
+        while len(idx.fetch(ids=ids, namespace=generation).vectors) != len(ids):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Staged index did not become readable; previous index retained")
+            await asyncio.sleep(1)
+    idx.upsert(vectors=[{
+        "id": namespace,
+        "values": [1.0] + [0.0] * (embedding_dimensions() - 1),
+        "metadata": {"active_namespace": generation, "previous_namespace": previous_namespace,
+                     "chunks": len(vectors), "published_at": time.time()},
+    }], namespace="__index_catalog")
+    return {"namespace": namespace, "generation": generation, "chunks": len(vectors),
+            "embedded": embedded, "reused": reused, "pinecone": True}
 
 
 def get_pinecone():
@@ -940,6 +1002,7 @@ async def retrieve_context(namespace, query, limit=3, extension=None, target_pat
     success = False
     try:
         idx = client.Index(os.getenv("PINECONE_INDEX"))
+        namespace = active_namespace(idx, namespace)
         query_vector = await embed_text(query)
 
         prioritized = []
@@ -1021,6 +1084,7 @@ async def retrieve_symbol_references(namespace, symbol_info: dict, extension=Non
     success = False
     try:
         idx = client.Index(os.getenv("PINECONE_INDEX"))
+        namespace = active_namespace(idx, namespace)
         query_text = f"{qualified_name or symbol} {new_signature or ''}".strip()
         query_vector = await embed_text(query_text)
         source_stem = Path(source_path).stem if source_path else ""

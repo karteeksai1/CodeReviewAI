@@ -74,3 +74,9 @@ The multi-agent review pipeline is evaluated against a 30-file benchmark dataset
 | **Style Recall** | 5.26% | **78.95%** |
 
 See [`evals/README.md`](evals/README.md) for benchmark setup and evaluation workflows.
+
+## Incremental embedding and safe publication
+
+Index refreshes reuse vectors when chunk text, path, and embedding configuration are unchanged. Source parsing and metadata are rebuilt to capture dependency changes. Each refresh uploads a complete staging namespace and waits for its records to become readable before publishing its pointer in Pinecone's `__index_catalog` namespace. Retrieval resolves that pointer; legacy indexes remain readable until the first successful publication. Deleted and renamed chunks are omitted from the new generation. Embedding API failures abort publication.
+
+This saves embedding calls; it still scans the repository and uploads all vectors for safe snapshot publication. Index writers are serialized per repository on one agent host (including multiple processes). Deploy a single indexing host; multiple hosts require a distributed lock. Old generations are retained to protect in-flight readers and allow recovery; operators should remove unused generations after a retention window. Staging failures retain the previous published index.

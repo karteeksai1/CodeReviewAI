@@ -69,7 +69,7 @@ async function handleIndexingJob(job, payload) {
     await updateIndexingJob(indexingJob?.id, {
       status: "completed",
       chunks: result.chunks,
-      embedded: result.chunks,
+      embedded: result.embedded ?? result.chunks,
       message: `Codebase index refreshed after PR #${pullRequest.number} merge`
     });
     logger.info({ jobId: job.id, repository: repository.full_name, chunks: result.chunks }, "merged PR index refresh completed");

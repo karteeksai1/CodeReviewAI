@@ -4,7 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -128,28 +128,24 @@ class SymbolResolutionCollisionTests(unittest.TestCase):
 
 
 class IndexingReliabilityTests(unittest.TestCase):
-    def test_empty_repo_still_deletes_namespace_and_upsert_errors_raise(self):
+    def test_empty_repo_publishes_snapshot_and_upsert_errors_raise(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mock_idx = MagicMock()
+            mock_idx.fetch.return_value.vectors = {}
             mock_client = MagicMock()
             mock_client.Index.return_value = mock_idx
 
-            with patch.object(rag, "get_pinecone", return_value=mock_client):
+            with patch.object(rag, "get_pinecone", return_value=mock_client), patch.object(rag, "embed_text", new_callable=AsyncMock, return_value=[1.0]*384):
                 res = asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
             self.assertEqual(res["chunks"], 0)
-            mock_idx.delete.assert_called_once_with(delete_all=True, namespace="owner__repo")
-
-            # Non-404 delete errors must propagate
-            mock_idx.delete.side_effect = RuntimeError("pinecone down")
-            with patch.object(rag, "get_pinecone", return_value=mock_client):
-                with self.assertRaises(RuntimeError):
-                    asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
+            mock_idx.delete.assert_not_called()
+            self.assertEqual(mock_idx.upsert.call_args.kwargs["namespace"], "__index_catalog")
 
             # Upsert errors must propagate
             Path(tmpdir, "app.py").write_text("def hello():\n    return 1\n", encoding="utf8")
             mock_idx.delete.side_effect = None
             mock_idx.upsert.side_effect = RuntimeError("upsert failed")
-            with patch.object(rag, "get_pinecone", return_value=mock_client):
+            with patch.object(rag, "get_pinecone", return_value=mock_client), patch.object(rag, "embed_text", new_callable=AsyncMock, return_value=[1.0]*384):
                 with self.assertRaises(RuntimeError):
                     asyncio.run(rag.index_repository(tmpdir, "owner/repo"))
 
