@@ -759,6 +759,18 @@ function ReviewDetail({ review, isLatest, onPipelineNodeClick }: { review: Revie
         )}
       </div>
       <p className="muted" style={{ marginTop: "4px" }}>{review.summary ?? review.title}</p>
+      <details style={{ marginBottom: "16px" }}>
+        <summary>Risk score: {review.risk_score ?? "Pending"} / 100 — how it is calculated</summary>
+        <p>Higher scores indicate more severe findings. This is a heuristic priority score, not a probability of failure. It has not been calibrated against production outcomes.</p>
+        <p>Critical = 100, high = 80, medium = 55, low = 25, info = 10. Add the weights, divide by 3, and cap at 100. Confidence does not change the score.</p>
+        {review.risk_details ? <>
+          <table><thead><tr><th>Severity</th><th>Findings</th><th>Points before cap</th></tr></thead>
+            <tbody>{review.risk_details.breakdown.filter(row => row.count > 0).map(row =>
+              <tr key={row.severity}><td>{row.severity}</td><td>{row.count}</td><td>{row.points.toFixed(2)}</td></tr>)}</tbody>
+          </table>
+          <p>{review.risk_details.capped ? `Uncapped total: ${review.risk_details.uncapped_score}. Limited to 100.` : "Calculated from the final deduplicated findings listed below."}</p>
+        </> : <p>No saved score breakdown is available for this review.</p>}
+      </details>
       {(() => {
         const getBadge = () => {
           if (review.mergeable === false) {

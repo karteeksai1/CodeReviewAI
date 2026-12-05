@@ -8,7 +8,7 @@ import { createIndexingJob, createReview, initDb, insertFindings, query, updateI
 import { logger } from "../logger.js";
 import { requestAgentIndex, requestAgentReview } from "../services/agent-bridge.js";
 import { fetchPullRequestContext, postReviewSummary } from "../services/github.js";
-import { SEVERITY_WEIGHT, calculateRiskScore, runDeterministicChecks, deduplicateFindings, normalizeCategory } from "../services/deterministic-checks.js";
+import { SEVERITY_WEIGHT, calculateRiskScore, explainRiskScore, runDeterministicChecks, deduplicateFindings, normalizeCategory } from "../services/deterministic-checks.js";
 import { connection, REVIEW_QUEUE_NAME } from "./index.js";
 
 await initDb();
@@ -201,7 +201,8 @@ const worker = new Worker(REVIEW_QUEUE_NAME, async (job) => {
     });
     await upsertAgentRuns(review?.id, finalAgentRuns);
     let finalSummary = agentResult.summary;
-    let finalRiskScore = agentResult.risk_score ?? calculateRiskScore(findings);
+    const riskDetails = explainRiskScore(findings);
+    let finalRiskScore = riskDetails.score;
     if (deterministicFindings.length > 0) {
       finalRiskScore = calculateRiskScore(findings);
       const sorted = [...findings].sort((a, b) => (SEVERITY_WEIGHT[b.severity] ?? 0) - (SEVERITY_WEIGHT[a.severity] ?? 0));
@@ -212,7 +213,7 @@ const worker = new Worker(REVIEW_QUEUE_NAME, async (job) => {
       finalSummary = "Warning: Diff resolved to empty or near-empty content. No code was available to review.";
     }
     const posted = await postReviewSummary({ owner, repo, pullNumber: pullRequest.number, installationId, headSha: context.pullRequest.headSha, summary: finalSummary, findings, files: context.files });
-    await updateReview(review?.id, { status: "completed", summary: finalSummary, riskScore: finalRiskScore, postedToGithub: posted, completedAt: new Date() });
+    await updateReview(review?.id, { status: "completed", summary: finalSummary, riskScore: finalRiskScore, riskDetails, postedToGithub: posted, completedAt: new Date() });
     return { findings: findings.length, riskScore: finalRiskScore, posted };
   } catch (err) {
     let message = err.message || String(err);

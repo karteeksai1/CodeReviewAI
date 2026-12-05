@@ -9,12 +9,25 @@ export const SEVERITY_WEIGHT = {
   info: 10
 };
 
+export function explainRiskScore(findings = []) {
+  const breakdown = Object.entries(SEVERITY_WEIGHT).map(([severity, weight]) => {
+    const count = findings.filter(f => (f.severity ?? "info") === severity).length;
+    return { severity, count, weight, points: count * weight / 3 };
+  });
+  const total = breakdown.reduce((sum, row) => sum + row.count * row.weight, 0);
+  return {
+    version: "severity-sum-v1", calibrated: false,
+    formula: "min(100, sum of severity weights / 3)",
+    score: Math.round(Math.min(100, total / 3) * 100) / 100,
+    uncapped_score: Math.round(total / 3 * 100) / 100,
+    capped: total > 300, breakdown,
+    contributors: findings.map(f => ({ title: f.title, path: f.path, line: f.line,
+      severity: f.severity, points: (SEVERITY_WEIGHT[f.severity ?? "info"] ?? 0) / 3 }))
+  };
+}
+
 export function calculateRiskScore(findings) {
-  const sumWeights = (findings || []).reduce(
-    (sum, item) => sum + (SEVERITY_WEIGHT[item?.severity ?? "info"] ?? 0),
-    0
-  );
-  return Math.round(Math.min(100, sumWeights / 3) * 100) / 100;
+  return explainRiskScore(findings || []).score;
 }
 
 export function checkJsSyntax(code, filename) {

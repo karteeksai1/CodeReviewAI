@@ -69,6 +69,7 @@ export async function initDb() {
       created_at timestamptz not null default now(),
       updated_at timestamptz not null default now()
     );
+    alter table reviews add column if not exists risk_details jsonb;
     create table if not exists findings (
       id bigserial primary key,
       review_id bigint references reviews(id) on delete cascade,
@@ -192,6 +193,7 @@ export async function updateReview(reviewId, fields) {
   const dbFields = {};
   if (fields.status !== undefined) dbFields.status = fields.status;
   if (fields.summary !== undefined) dbFields.summary = fields.summary;
+  if (fields.riskDetails !== undefined) dbFields.risk_details = JSON.stringify(fields.riskDetails);
   if (fields.riskScore !== undefined) dbFields.risk_score = fields.riskScore;
   if (fields.risk_score !== undefined) dbFields.risk_score = fields.risk_score;
   if (fields.postedToGithub !== undefined) dbFields.posted_to_github = fields.postedToGithub;

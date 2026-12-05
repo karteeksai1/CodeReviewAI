@@ -9,6 +9,13 @@ export type Review = {
   status: string;
   summary: string | null;
   risk_score: string | null;
+  risk_details?: {
+    version: string;
+    calibrated: boolean;
+    capped: boolean;
+    uncapped_score: number;
+    breakdown: Array<{ severity: string; count: number; weight: number; points: number }>;
+  } | null;
   full_name: string;
   number: number;
   title: string;
